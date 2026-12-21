@@ -4,6 +4,12 @@
 * text=auto
 
 ###############################################################################
+# Treat third-party/static frontend assets as vendored so GitHub accurately
+# reports C# as the primary language of this ASP.NET Core MVC project.
+###############################################################################
+Blog/wwwroot/** linguist-vendored
+
+###############################################################################
 # Set default behavior for command prompt diff.
 #
 # This is need for earlier builds of msysgit that does not have it on by
@@ -49,7 +55,7 @@
 # 
 # Convert binary document formats to text before diffing them. This feature
 # is only available from the command line. Turn it on by uncommenting the 
-# entries below.
+# entries below
 ###############################################################################
 #*.doc   diff=astextplain
 #*.DOC   diff=astextplain
