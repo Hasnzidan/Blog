@@ -2,15 +2,12 @@ using AspNetCoreHero.ToastNotification;
 using AspNetCoreHero.ToastNotification.Extensions;
 using Blog.Data;
 using Blog.Models;
-using Blog.Utilites;
 using Microsoft.AspNetCore.Identity;
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Http;
-using Microsoft.EntityFrameworkCore;
-using System.Globalization;
 using Microsoft.AspNetCore.Localization;
 using Microsoft.AspNetCore.Mvc.Razor;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
+using System.Globalization;
 
 namespace Blog
 {
@@ -113,23 +110,28 @@ namespace Blog
                         await roleManager.CreateAsync(new IdentityRole(role));
                 }
 
-                // Ensure admin user exists
-                string email = "admin@blog.com";
-                string password = "Admin@123";
+                // Seed admin user securely from configuration (User Secrets / Environment Variables)
+                var adminEmail = builder.Configuration["AdminSeed:Email"];
+                var adminPassword = builder.Configuration["AdminSeed:Password"];
 
-                if (await userManager.FindByEmailAsync(email) == null)
+                if (!string.IsNullOrWhiteSpace(adminEmail) &&
+                    !string.IsNullOrWhiteSpace(adminPassword) &&
+                    await userManager.FindByEmailAsync(adminEmail) == null)
                 {
                     var user = new ApplicationUser
                     {
-                        UserName = email,
-                        Email = email,
+                        UserName = adminEmail,
+                        Email = adminEmail,
                         FirstName = "Admin",
                         LastName = "User",
                         EmailConfirmed = true
                     };
 
-                    await userManager.CreateAsync(user, password);
-                    await userManager.AddToRoleAsync(user, "Admin");
+                    var createResult = await userManager.CreateAsync(user, adminPassword);
+                    if (createResult.Succeeded)
+                    {
+                        await userManager.AddToRoleAsync(user, "Admin");
+                    }
                 }
             }
 
