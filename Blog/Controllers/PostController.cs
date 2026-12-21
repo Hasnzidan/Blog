@@ -1,25 +1,32 @@
-using Microsoft.AspNetCore.Mvc;
-using Microsoft.AspNetCore.Mvc.Rendering;
-using Microsoft.EntityFrameworkCore;
+using AspNetCoreHero.ToastNotification.Abstractions;
 using Blog.Data;
 using Blog.Models;
 using Blog.ViewModels;
 using Microsoft.AspNetCore.Authorization;
-using System.Security.Claims;
-using AspNetCoreHero.ToastNotification.Abstractions;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.Rendering;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
+using System.Security.Claims;
 
 namespace Blog.Controllers
 {
     public class PostController : Controller
     {
+        private static readonly HashSet<string> AllowedImageExtensions = new(StringComparer.OrdinalIgnoreCase)
+        {
+            ".jpg", ".jpeg", ".png", ".webp"
+        };
+
+        private const long MaxThumbnailSizeBytes = 2 * 1024 * 1024; // 2 MB
+
         private readonly ApplicationDbContext _context;
         private readonly IWebHostEnvironment _environment;
         private readonly INotyfService _notification;
         private readonly IStringLocalizer<PostController> _localizer;
 
         public PostController(
-            ApplicationDbContext context, 
+            ApplicationDbContext context,
             IWebHostEnvironment environment,
             INotyfService notification,
             IStringLocalizer<PostController> localizer)
@@ -31,15 +38,10 @@ namespace Blog.Controllers
         }
 
         // GET: Post/Create
-        public IActionResult Create()
+        [Authorize]
+        public async Task<IActionResult> Create()
         {
-            if (User.Identity?.IsAuthenticated != true)
-            {
-                _notification.Warning(_localizer["PleaseLoginToCreatePost"]);
-                return RedirectToAction("Login", "Account", new { returnUrl = Url.Action("Create", "Post") });
-            }
-
-            var categories = _context.Categories.ToList();
+            var categories = await _context.Categories.AsNoTracking().ToListAsync();
 
             if (!categories.Any())
             {
@@ -52,42 +54,32 @@ namespace Blog.Controllers
         }
 
         // POST: Post/Create
+        [Authorize]
         [HttpPost]
         [ValidateAntiForgeryToken]
-        public async Task<IActionResult> Create([Bind("TitleAr,TitleEn,ShortDescriptionAr,ShortDescriptionEn,DescriptionAr,DescriptionEn,CategoryId")] Post post, IFormFile? thumbnail)
+        public async Task<IActionResult> Create(
+            [Bind("TitleAr,TitleEn,ShortDescriptionAr,ShortDescriptionEn,DescriptionAr,DescriptionEn,CategoryId")] Post post,
+            IFormFile? thumbnail)
         {
-            if (User.Identity?.IsAuthenticated != true)
+            if (ModelState.IsValid && !string.IsNullOrWhiteSpace(post.TitleEn) && !string.IsNullOrWhiteSpace(post.TitleAr))
             {
-                _notification.Warning(_localizer["PleaseLoginToCreatePost"]);
-                return RedirectToAction("Login", "Account", new { returnUrl = Url.Action("Create", "Post") });
-            }
-
-            if (ModelState.IsValid && post.TitleEn != null && post.TitleAr != null)
-            {
-                // Set creation date and author
-                post.CreateDate = DateTime.Now;
-                post.Slug = GenerateSlug(post.TitleEn); // Using English title for slug
-                post.ApplicationUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
-
                 if (thumbnail != null)
                 {
-                    string uploadsFolder = Path.Combine(_environment.WebRootPath, "images", "blog");
-                    string uniqueFileName = Guid.NewGuid().ToString() + "_" + thumbnail.FileName;
-                    string filePath = Path.Combine(uploadsFolder, uniqueFileName);
-
-                    // Create directory if it doesn't exist
-                    if (!Directory.Exists(uploadsFolder))
+                    var (savedUrl, errorMessage) = await TrySaveThumbnailAsync(thumbnail);
+                    if (errorMessage != null)
                     {
-                        Directory.CreateDirectory(uploadsFolder);
+                        ModelState.AddModelError("thumbnail", errorMessage);
+                        _notification.Error(errorMessage);
+                        await PopulateCategoriesAsync(post.CategoryId);
+                        return View(post);
                     }
 
-                    using (var fileStream = new FileStream(filePath, FileMode.Create))
-                    {
-                        await thumbnail.CopyToAsync(fileStream);
-                    }
-
-                    post.ThumbnailUrl = "/images/blog/" + uniqueFileName;
+                    post.ThumbnailUrl = savedUrl;
                 }
+
+                post.CreateDate = DateTime.UtcNow;
+                post.Slug = await GenerateUniqueSlugAsync(post.TitleEn);
+                post.ApplicationUserId = User.FindFirstValue(ClaimTypes.NameIdentifier);
 
                 _context.Add(post);
                 await _context.SaveChangesAsync();
@@ -96,8 +88,7 @@ namespace Blog.Controllers
                 return RedirectToAction("Detail", new { slug = post.Slug });
             }
 
-            var categories = _context.Categories.ToList();
-            ViewBag.Categories = new SelectList(categories, "Id", "Name", post.CategoryId);
+            await PopulateCategoriesAsync(post.CategoryId);
             return View(post);
         }
 
@@ -111,6 +102,7 @@ namespace Blog.Controllers
             }
 
             var post = await _context.Posts
+                .AsNoTracking()
                 .Include(p => p.Category)
                 .Include(p => p.User)
                 .FirstOrDefaultAsync(p => p.Slug == slug);
@@ -125,9 +117,11 @@ namespace Blog.Controllers
         }
 
         // GET: Post/Edit/5
+        [Authorize]
         public async Task<IActionResult> Edit(int id)
         {
             var post = await _context.Posts
+                .AsNoTracking()
                 .Include(p => p.Category)
                 .Include(p => p.User)
                 .FirstOrDefaultAsync(p => p.Id == id);
@@ -150,13 +144,12 @@ namespace Blog.Controllers
                 ThumbnailUrl = post.ThumbnailUrl
             };
 
-            var categories = await _context.Categories.ToListAsync();
-            ViewBag.Categories = new SelectList(categories, "Id", "Name", post.CategoryId);
-
+            await PopulateCategoriesAsync(post.CategoryId);
             return View(editVM);
         }
 
         // POST: Post/Edit/5
+        [Authorize]
         [HttpPost]
         [ValidateAntiForgeryToken]
         public async Task<IActionResult> Edit(EditPostVM model, IFormFile? thumbnail)
@@ -169,6 +162,21 @@ namespace Blog.Controllers
                     return NotFound();
                 }
 
+                if (thumbnail != null)
+                {
+                    var (savedUrl, errorMessage) = await TrySaveThumbnailAsync(thumbnail);
+                    if (errorMessage != null)
+                    {
+                        ModelState.AddModelError("thumbnail", errorMessage);
+                        _notification.Error(errorMessage);
+                        await PopulateCategoriesAsync(model.CategoryId);
+                        return View(model);
+                    }
+
+                    DeleteThumbnailIfExists(post.ThumbnailUrl);
+                    post.ThumbnailUrl = savedUrl;
+                }
+
                 post.TitleAr = model.TitleAr ?? string.Empty;
                 post.TitleEn = model.TitleEn ?? string.Empty;
                 post.ShortDescriptionAr = model.ShortDescriptionAr ?? string.Empty;
@@ -176,53 +184,86 @@ namespace Blog.Controllers
                 post.DescriptionAr = model.DescriptionAr ?? string.Empty;
                 post.DescriptionEn = model.DescriptionEn ?? string.Empty;
                 post.CategoryId = model.CategoryId;
-                post.Slug = GenerateSlug(model.TitleEn ?? string.Empty);
-
-                if (thumbnail != null)
-                {
-                    string uploadsFolder = Path.Combine(_environment.WebRootPath, "images", "blog");
-                    string uniqueFileName = Guid.NewGuid().ToString() + "_" + thumbnail.FileName;
-                    string filePath = Path.Combine(uploadsFolder, uniqueFileName);
-
-                    if (!Directory.Exists(uploadsFolder))
-                    {
-                        Directory.CreateDirectory(uploadsFolder);
-                    }
-
-                    using (var fileStream = new FileStream(filePath, FileMode.Create))
-                    {
-                        await thumbnail.CopyToAsync(fileStream);
-                    }
-
-                    // Delete old thumbnail if exists
-                    if (!string.IsNullOrEmpty(post.ThumbnailUrl))
-                    {
-                        var oldFilePath = Path.Combine(_environment.WebRootPath, post.ThumbnailUrl.TrimStart('/'));
-                        if (System.IO.File.Exists(oldFilePath))
-                        {
-                            System.IO.File.Delete(oldFilePath);
-                        }
-                    }
-
-                    post.ThumbnailUrl = "/images/blog/" + uniqueFileName;
-                }
+                post.Slug = await GenerateUniqueSlugAsync(model.TitleEn, excludePostId: post.Id);
 
                 await _context.SaveChangesAsync();
                 _notification.Success(_localizer["PostUpdatedSuccessfully"]);
                 return RedirectToAction("Detail", new { slug = post.Slug });
             }
 
-            var categories = await _context.Categories.ToListAsync();
-            ViewBag.Categories = new SelectList(categories, "Id", "Name", model.CategoryId);
+            await PopulateCategoriesAsync(model.CategoryId);
             return View(model);
         }
 
-        private string GenerateSlug(string? title)
+        private async Task PopulateCategoriesAsync(int? selectedCategoryId = null)
+        {
+            var categories = await _context.Categories.AsNoTracking().ToListAsync();
+            ViewBag.Categories = new SelectList(categories, "Id", "Name", selectedCategoryId);
+        }
+
+        private async Task<(string? Url, string? ErrorMessage)> TrySaveThumbnailAsync(IFormFile thumbnail)
+        {
+            if (thumbnail.Length == 0)
+                return (null, "Uploaded file is empty.");
+
+            if (thumbnail.Length > MaxThumbnailSizeBytes)
+                return (null, "Thumbnail image must be 2 MB or smaller.");
+
+            var extension = Path.GetExtension(thumbnail.FileName);
+            if (string.IsNullOrEmpty(extension) || !AllowedImageExtensions.Contains(extension))
+                return (null, "Only .jpg, .jpeg, .png, and .webp image files are allowed.");
+
+            var uploadsFolder = Path.Combine(_environment.WebRootPath, "images", "blog");
+            Directory.CreateDirectory(uploadsFolder);
+
+            var safeFileName = $"{Guid.NewGuid():N}{extension.ToLowerInvariant()}";
+            var filePath = Path.Combine(uploadsFolder, safeFileName);
+
+            using (var fileStream = new FileStream(filePath, FileMode.Create))
+            {
+                await thumbnail.CopyToAsync(fileStream);
+            }
+
+            return ($"/images/blog/{safeFileName}", null);
+        }
+
+        private void DeleteThumbnailIfExists(string? thumbnailUrl)
+        {
+            if (string.IsNullOrWhiteSpace(thumbnailUrl))
+                return;
+
+            var fileName = Path.GetFileName(thumbnailUrl);
+            var safePath = Path.Combine(_environment.WebRootPath, "images", "blog", fileName);
+            if (System.IO.File.Exists(safePath))
+            {
+                System.IO.File.Delete(safePath);
+            }
+        }
+
+        private async Task<string> GenerateUniqueSlugAsync(string? title, int? excludePostId = null)
+        {
+            var baseSlug = GenerateSlug(title);
+            if (string.IsNullOrEmpty(baseSlug))
+                baseSlug = $"post-{Guid.NewGuid():N}"[..13];
+
+            var candidate = baseSlug;
+            var suffix = 1;
+
+            while (await _context.Posts.AnyAsync(p => p.Slug == candidate && (!excludePostId.HasValue || p.Id != excludePostId.Value)))
+            {
+                candidate = $"{baseSlug}-{suffix}";
+                suffix++;
+            }
+
+            return candidate;
+        }
+
+        private static string GenerateSlug(string? title)
         {
             if (string.IsNullOrEmpty(title))
                 return string.Empty;
 
-            string slug = title.ToLower()
+            string slug = title.ToLowerInvariant()
                 .Replace(" ", "-")
                 .Replace("&", "and")
                 .Replace("'", "")
@@ -234,25 +275,12 @@ namespace Blog.Controllers
                 .Replace("/", "-")
                 .Replace("\\", "-");
 
-            // Remove any double dashes
             while (slug.Contains("--"))
             {
                 slug = slug.Replace("--", "-");
             }
 
-            // Remove trailing dash
-            if (slug.EndsWith("-"))
-                slug = slug.Substring(0, slug.Length - 1);
-
-            return slug;
-        }
-
-        private string GetUniqueFileName(string fileName)
-        {
-            fileName = Path.GetFileName(fileName);
-            return Path.GetFileNameWithoutExtension(fileName)
-                   + "_" + Guid.NewGuid().ToString().Substring(0, 4)
-                   + Path.GetExtension(fileName);
+            return slug.Trim('-');
         }
     }
 }
